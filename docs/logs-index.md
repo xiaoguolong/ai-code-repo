@@ -244,3 +244,25 @@ logs/week-<NN>/<test|deploy|migration|acceptance|commit>/target-week<NN>-<用途
 > 前端 `tools/web-ci.ps1` 全绿（typecheck 0 / Vitest 23 / build）。
 > 真机 **PASS**：20 页 PDF → `pageCount=20`、`分批=3`、59 块；clean prompt 8697/13312 token；
 > 指标 `ingest_job_total` / `ingest_step_duration_seconds` 可见。
+## 13. 第 34 周关键日志
+
+| 日志 | 证明什么 |
+|------|----------|
+| `logs/week-34/test/target-week34-baseline.log` | 变更前基线 **1066** 全绿（ai-core 108 / enterprise 103 / patient 21 / platform 734 / gateway 100） |
+| `logs/week-34/test/target-week34-enterprise-2.log` | 首次跑 enterprise：2 例批次续跑用例失败（模拟方式问题）与修复依据 |
+| `logs/week-34/test/target-week34-enterprise-3.log` | enterprise **120** + ai-core **113** 全绿；V9 `now at version v9` |
+| `logs/week-34/test/target-week34-full.log` | 根聚合 **1092** 全绿（ai-core 113 / enterprise 124 / patient 21 / platform 734 / gateway 100） |
+| `logs/week-34/ci/typecheck*.log` / `test*.log` / `build*.log` | 前端 typecheck 0 / Vitest **27** / build 成功（首次与视图微调后两次均绿） |
+| `logs/week-34/ci/*-hiw.log` | 追加「Agent 原理页」：typecheck 0 / Vitest **33**（+6）/ build 成功 |
+| `logs/week-34/acceptance/target-week34-cloud-check.log` | 云端一键只读验收 **PASS=8 FAIL=0**（审计接口 403/200、V9、4 列 + 2 表、页面 200） |
+| `logs/week-34/acceptance/target-week34-seed-docs.log` | 首次入库：kb id=9、7 篇 + 97 切片；平台绑定最初 401（脚本 header 用错） |
+| `logs/week-34/acceptance/target-week34-seed-docs2.log` | 修复后：绑定 `ACTIVE`、问答 `hitCount=4`，答案仍含思考过程（缺陷证据） |
+| `logs/week-34/acceptance/target-week34-qa-fix-deploy.log` | 平台 jar 发布（health 200）+ `PLATFORM_KNOWLEDGE_MODEL`/`INGEST_CLEAN_MODEL` 落盘 |
+| `logs/week-34/test/target-week34-platform-qa.log` | 平台 **742** 全绿（新增 `KnowledgeAnswerSanitizerTest` 6、`KnowledgeQaAgentTest` +2） |
+| `logs/week-34/test/target-week34-full2.log` | 修复后根聚合 **1100** 全绿（ai-core 113 / enterprise 124 / patient 21 / platform 742 / gateway 100） |
+
+> 2026-12-12 16:34 已发布 enterprise jar + web（`app.jar.prev` / `web.prev` 可回滚）；
+> 真实 429 → 自动重跑演练待配额耗尽时补做，证据补到 `logs/week-34/acceptance/`。
+
+> 真机 429 → 自动重试演练待发布后执行，证据补到 `logs/week-34/acceptance/`；
+> 步骤与 PromQL 见 `docs/deploy/week-34-ops.md`。

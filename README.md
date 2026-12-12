@@ -1244,6 +1244,60 @@ gateway 100），前端 typecheck 0 / Vitest **23** / build 成功。
 
 ---
 
+# 第34周：额度耗尽可自愈（失败分类 + 延迟重试）+ W33 遗留 P1
+
+- [x] **失败分类**：厂商 429 / 配额错误 → `QUOTA_EXHAUSTED`（落 `error_code` + `retry_after_seconds`），
+  普通 OCR / 清洗 / 向量失败分别落 `OCR_FAILED` / `LLM_FAILED` / `EMBEDDING_FAILED`
+- [x] **延迟重试**：5m → 15m → 1h，最多 3 次；厂商 `Retry-After` 优先（封顶 180 分钟）；
+  预算用尽停在 `FAILED` 并提示人工；扫描器用条件更新抢执行权，线程池满重排 5 分钟
+- [x] **按批续跑**：OCR 批次断点 `ingest_job_batch`，重试只补未成功批次（页区间不匹配则不复用）
+- [x] **页面**：节点抽屉"上游额度不足，已安排在 HH:mm 自动重试（第 n 次）"+"立即重试"；
+  列表显示"重试 HH:mm"；已排期时轮询降到 15s
+- [x] **指标**：`ingest_quota_exhausted_total{provider}`、`ingest_retry_scheduled_total{attempt}`
+- [x] **治理审计**：清空 prompt 落 `ingest_admin_audit`（令牌 sha256 前 8 位 + IP + 条数），
+  新增 `GET /api/v1/admin/ingest-jobs/audit`
+- [x] **W33 遗留**：OCR/清洗产物即时落库（重试真正跳过 OCR）、`INGEST_CLEAN_MODEL=deepseek-chat`
+  写入配置模板、平台绑定页 admin 导入顺序指引
+
+交付：Spec `docs/specs/week-34.md` ｜ 接口 `docs/api/week-34-api.md` ｜
+实现日志 `notes/impl-logs/week-34.md` ｜ 运维 `docs/deploy/week-34-ops.md`
+
+实测：根聚合 **1092** 全绿（ai-core 113 / enterprise 124 / patient 21 / platform 734 / gateway 100），
+前端 typecheck 0 / Vitest **27** / build 成功；H2 首次 `Successfully applied 8 migrations ... now at version v9`。
+**云端已发布（2026-12-12 16:34）**：真实 PostgreSQL `now at version v9`；一键只读验收 **PASS=8 FAIL=0**
+（审计接口 403/200、4 列 + 2 表、页面 200）。真实 429 → 自动重跑演练待配额耗尽时补做。
+
+---
+
+# 补充：Agent 工程原理（可现场跑一次）
+
+- [x] **原理页** `/how-it-works`（菜单「Agent 原理」）：五个阶段（接入预检 → 执行编排 → Agent 运行时 →
+  输出治理 → 落库/审计/指标）、工具装饰器洋葱、六个关键机制、代码地图、周次对应
+- [x] **现场运行**：选 Agent（7 个）→ 填参数（P001/P002 演示）→ 调 `POST /agents/{key}/runs` →
+  展示执行记录（状态/模型/token/耗时）、阶段状态、`outputJson.steps` 工具轨迹、引用/降级/审批标签、原始 JSON
+- [x] **实现说明**：`docs/agent-internals.md`（mermaid 调用链、三种运行时、记忆/HITL、代码地图、演示数据）
+
+实测：前端 typecheck 0 / Vitest **33**（+6，新增 `agentTrace` 轨迹解析用例）/ build 成功；
+云端 `/how-it-works` 200，产物含「Agent 工程原理」。
+
+---
+
+# 补充：原理文档已录进知识库（可以直接提问）
+
+- [x] **入库**：企业知识库 `项目原理与文档`（kb id=9）录 7 篇（项目总览、Agent 原理、W32/W33/W34 规格、
+  W34 接口、W34 运维），**97** 个切片、1024 维；平台绑定 `ACTIVE`
+- [x] **提问入口**：平台「知识库问答」页选该库；示例问题（实测）：
+  「Agent 运行分为哪几个阶段」「有哪些前端页面」「为什么要先检索再生成」「额度耗尽怎么处理」
+- [x] **质量修复**：问答模型改 `deepseek-chat`（推理模型会把思考过程写进正文）；新增
+  `KnowledgeAnswerSanitizer` 剥掉思考段（全思考则降级摘录）；检索上下文带文档名，引用可落到 [文档名 第N片段]
+- [x] **脚本**：`deploy/app/cloud-week34-seed-agent-docs.sh`（幂等入库+绑定+自检）、
+  `cloud-week34-ask.sh`（只读提问）、`cloud-week34-qa-fix.sh`（发布与配置）
+
+实测：平台 **742** 用例全绿（+8：清洗 6 + Agent 2）、ai-core 113、根聚合 **1100** 全绿；云端问答 `hitCount=4`、
+引用带文档名、`model=deepseek-flash`、单次约 1.4k token。
+
+---
+
 # 第六阶段：企业项目实战（第6个月）
 
 
