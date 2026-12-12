@@ -12,8 +12,6 @@ import com.aicode.core.domain.model.PromptTemplate;
 import com.aicode.core.domain.model.TokenUsage;
 import com.aicode.core.domain.model.ToolCall;
 import com.aicode.core.domain.model.ToolResult;
-import com.aicode.core.domain.model.VectorSearchHit;
-import com.aicode.core.domain.RagContextAssembler;
 import com.aicode.core.domain.port.ChatModelPort;
 import com.aicode.core.domain.port.PromptTemplatePort;
 import com.aicode.core.domain.port.ToolPort;
@@ -34,7 +32,7 @@ import java.util.List;
  * 知识库问答 Agent（Week 25，README 第 6 阶段 Agent 3）。
  *
  * <p>链路：调用 {@code KnowledgeSearchTool}（走 RBAC + Guardrail + 观测链）→ 取切片 →
- * {@link RagContextAssembler} 组装上下文 → 平台模型生成带引用的答案。</p>
+ * 带文档名的检索上下文 → 平台模型生成带引用的答案（Week 34 起对推理型模型输出做清洗）。</p>
  *
  * <p>三条安全约束：</p>
  * <ol>
@@ -136,21 +134,18 @@ public class KnowledgeQaAgent {
         String fallback = composeExcerptAnswer(hits);
         try {
             PromptTemplate system = promptTemplatePort.load(PROMPT_NAME);
-            List<VectorSearchHit> context = hits.stream()
-                    .map(hit -> new VectorSearchHit(
-                            hit.documentId(), hit.knowledgeBaseId(), hit.chunkIndex(), hit.content(), hit.score()))
-                    .toList();
             List<ChatMessage> messages = List.of(
                     new ChatMessage(MessageRole.SYSTEM, system.content()),
-                    new ChatMessage(MessageRole.USER,
-                            RagContextAssembler.buildUserMessage(context, question)));
+                    new ChatMessage(MessageRole.USER, buildContextMessage(hits, question)));
             ChatOptions options = new ChatOptions(config.model(), config.temperature(), config.maxTokens());
             ChatResult result = listener == null
                     ? chatModelPort.chat(messages, options)
                     : chatModelPort.chatStream(messages, options, listener);
-            String content = result.content() == null ? "" : result.content().trim();
+            // 推理型模型会把思考过程写进正文；答案为空的清洗结果直接降级为原文摘录，
+            // 绝不把"我们需要回答用户问题…"当成答案（Week 34 真机暴露）。
+            String content = KnowledgeAnswerSanitizer.sanitize(result.content());
             if (content.isEmpty()) {
-                log.warn("[knowledge-qa] empty model content, degrade to excerpts");
+                log.warn("[knowledge-qa] blank/reasoning-only model content, degrade to excerpts");
                 return new AnswerOutcome(fallback, true, TokenUsage.unknown(), config.model());
             }
             String model = (result.model() == null || result.model().isBlank()) ? config.model() : result.model();
@@ -159,6 +154,26 @@ public class KnowledgeQaAgent {
             log.warn("[knowledge-qa] model/prompt unavailable, degrade to excerpts error={}", ex.getMessage());
             return new AnswerOutcome(fallback, true, TokenUsage.unknown(), config.model());
         }
+    }
+
+    /**
+     * 组装检索上下文（带文档名，便于模型按 [文档名 第N片段] 标注来源）。
+     *
+     * @param hits     命中切片
+     * @param question 问题
+     * @return user 消息正文
+     */
+    private String buildContextMessage(List<KnowledgeSearchHit> hits, String question) {
+        StringBuilder builder = new StringBuilder("参考资料：\n");
+        int index = 1;
+        for (KnowledgeSearchHit hit : hits) {
+            String name = hit.documentName().isBlank() ? hit.documentId() : hit.documentName();
+            builder.append('[').append(index++).append("] 《").append(name)
+                    .append("》第 ").append(hit.chunkIndex() + 1).append(" 片段：\n")
+                    .append(hit.content()).append("\n\n");
+        }
+        builder.append("问题：").append(question);
+        return builder.toString();
     }
 
     private String composeExcerptAnswer(List<KnowledgeSearchHit> hits) {

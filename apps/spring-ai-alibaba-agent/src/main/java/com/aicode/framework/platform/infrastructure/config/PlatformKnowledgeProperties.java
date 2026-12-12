@@ -26,6 +26,13 @@ public class PlatformKnowledgeProperties {
     private int maxTopK = 10;
     /** 问题长度上限。 */
     private int maxQuestionChars = 4000;
+    /**
+     * 知识库问答使用的模型（Week 34 追加）；空 = 沿用 {@code llm.model}。
+     *
+     * <p>建议配非推理模型（如 {@code deepseek-chat}）：推理模型会把思考过程写进正文，
+     * 检索问答的答案会变成"我们需要回答用户问题…"。</p>
+     */
+    private String model = "";
     /** 绑定对账配置（Week 27）。 */
     private Reconcile reconcile = new Reconcile();
 
@@ -113,6 +120,22 @@ public class PlatformKnowledgeProperties {
 
     public Reconcile getReconcile() {
         return reconcile;
+    }
+
+    public String getModel() {
+        return model;
+    }
+
+    public void setModel(String model) {
+        this.model = model;
+    }
+
+    /**
+     * @param fallback 全局模型（{@code llm.model}）
+     * @return 生效的问答模型：配置了就用配置，否则用全局
+     */
+    public String resolvedModel(String fallback) {
+        return model == null || model.isBlank() ? fallback : model.trim();
     }
 
     public void setReconcile(Reconcile reconcile) {

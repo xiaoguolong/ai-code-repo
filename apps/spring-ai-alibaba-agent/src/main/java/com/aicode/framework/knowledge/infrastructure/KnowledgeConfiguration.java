@@ -23,15 +23,20 @@ import org.springframework.context.annotation.Configuration;
 public class KnowledgeConfiguration {
 
     /**
-     * 知识库问答运行时参数（复用全局 LLM 配置）。
+     * 知识库问答运行时参数（Week 34：允许单独配非推理模型）。
      *
-     * @param llmProperties ai-core 的 LLM 配置
+     * @param llmProperties        ai-core 的 LLM 配置
+     * @param knowledgeProperties 知识库配置（{@code platform.knowledge.model} 可空）
      * @return 运行时参数
      */
     @Bean
-    KnowledgeRuntimeConfig knowledgeRuntimeConfig(LlmProperties llmProperties) {
+    KnowledgeRuntimeConfig knowledgeRuntimeConfig(
+            LlmProperties llmProperties,
+            PlatformKnowledgeProperties knowledgeProperties
+    ) {
         return new KnowledgeRuntimeConfig(
-                llmProperties.model(), llmProperties.temperature(), llmProperties.maxTokens());
+                knowledgeProperties.resolvedModel(llmProperties.model()),
+                llmProperties.temperature(), llmProperties.maxTokens());
     }
 
     /**

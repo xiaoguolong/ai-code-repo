@@ -157,6 +157,9 @@ platform:
     default-top-k: ${PLATFORM_KNOWLEDGE_DEFAULT_TOP_K:4}
     max-top-k: ${PLATFORM_KNOWLEDGE_MAX_TOP_K:10}
     max-question-chars: ${PLATFORM_KNOWLEDGE_MAX_QUESTION_CHARS:4000}
+    # Week 34：问答模型可单独指定；空 = 沿用 llm.model。
+    # 生产建议非推理模型（deepseek-chat）：推理模型会把思考过程写进正文，答案不可读。
+    model: ${PLATFORM_KNOWLEDGE_MODEL:}
     # Week 27：绑定对账（改名同步 / 删库标记 MISSING / 新增只统计）。
     reconcile:
       enabled: ${PLATFORM_KNOWLEDGE_RECONCILE_ENABLED:true}

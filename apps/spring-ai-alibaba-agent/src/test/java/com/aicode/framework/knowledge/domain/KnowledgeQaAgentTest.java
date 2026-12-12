@@ -3,6 +3,7 @@ package com.aicode.framework.knowledge.domain;
 import com.aicode.core.domain.exception.ChatModelException;
 import com.aicode.core.domain.exception.StreamCancelledException;
 import com.aicode.core.domain.exception.ToolExecutionException;
+import com.aicode.core.domain.model.ChatMessage;
 import com.aicode.core.domain.model.ChatOptions;
 import com.aicode.core.domain.model.ChatResult;
 import com.aicode.core.domain.model.ChatStreamListener;
@@ -20,6 +21,7 @@ import com.aicode.framework.knowledge.application.KnowledgeRuntimeConfig;
 import com.aicode.framework.knowledge.domain.model.KnowledgeAnswer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -116,6 +118,38 @@ class KnowledgeQaAgentTest {
 
         assertThatThrownBy(() -> agent(failing, mock(ChatModelPort.class)).run(KB_ID, "q"))
                 .isInstanceOf(ToolExecutionException.class);
+    }
+
+    @Test
+    void reasoningOnlyContentDegradesToExcerpts() {
+        ChatModelPort chat = mock(ChatModelPort.class);
+        when(chat.chat(anyList(), any(ChatOptions.class))).thenReturn(new ChatResult(
+                "我们需要回答用户问题。片段 1 有内容。用户问题要求给出结论，但片段不足。",
+                List.of(), FinishReason.STOP, new TokenUsage(10, 20, 30), "reasoner"));
+
+        KnowledgeAnswer answer = agent(toolWithHits(), chat).run(KB_ID, "q");
+
+        assertThat(answer.degraded()).isTrue();
+        assertThat(answer.answer()).contains("知识库检索结果");
+        assertThat(answer.answer()).doesNotContain("我们需要");
+    }
+
+    @Test
+    void contextCarriesDocumentNamesForCitations() {
+        ChatModelPort chat = mock(ChatModelPort.class);
+        when(chat.chat(anyList(), any(ChatOptions.class))).thenReturn(new ChatResult(
+                "HbA1c 每 3 个月复查 [糖尿病指南.pdf 第3片段]", List.of(), FinishReason.STOP,
+                new TokenUsage(1, 2, 3), "test-model"));
+        KnowledgeQaAgent agent = agent(toolWithHits(), chat);
+
+        agent.run(KB_ID, "q");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ChatMessage>> captor = ArgumentCaptor.forClass(List.class);
+        verify(chat).chat(captor.capture(), any(ChatOptions.class));
+        String userMessage = captor.getValue().get(1).content();
+        assertThat(userMessage).contains("《糖尿病指南.pdf》第 3 片段");
+        assertThat(userMessage).contains("问题：q");
     }
 
     @Test
