@@ -40,3 +40,44 @@ export function truncate(text: string | null | undefined, max = 80): string {
 export function tokenText(usage?: { totalTokens?: number } | null): string {
   return usage?.totalTokens ? String(usage.totalTokens) : '0';
 }
+
+/** 只显示时分（如"14:35"），用于下次重试时间。 */
+export function formatClock(value?: string | null): string {
+  if (!value) {
+    return '-';
+  }
+  const parsed = dayjs(value);
+  return parsed.isValid() ? parsed.format('HH:mm') : String(value);
+}
+
+/** 入库作业的失败/重试提示文案所需字段（与后端 DTO 同构）。 */
+export interface IngestRetryState {
+  status: string;
+  errorCode?: string;
+  retryCount?: number;
+  retryAfterSeconds?: number;
+  nextRetryAt?: string | null;
+}
+
+/**
+ * 生成失败/重试提示（Week 34）。
+ *
+ * <p>额度耗尽分两种：还有排期 → 告知自动重试时间；预算用完 → 要求人工介入。
+ * 其它失败返回空串由页面按通用错误展示。</p>
+ */
+export function retryHintText(job: IngestRetryState): string {
+  if (job.status !== 'FAILED') {
+    return '';
+  }
+  if (job.errorCode === 'QUOTA_EXHAUSTED') {
+    const attempt = job.retryCount ?? 0;
+    if (job.nextRetryAt) {
+      return `上游额度不足（OCR 配额），已安排在 ${formatClock(job.nextRetryAt)} 自动重试（第 ${attempt} 次）`;
+    }
+    return `上游额度不足（OCR 配额），自动重试已用尽（${attempt} 次），请手动重试`;
+  }
+  if (job.errorCode === 'OCR_FAILED') {
+    return 'OCR 识别失败（可手动重试）';
+  }
+  return '';
+}

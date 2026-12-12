@@ -25,7 +25,7 @@ import type {
 } from '@/api/types';
 import { ApiError } from '@/api/http';
 import { useEnterpriseAuthStore } from '@/stores/enterpriseAuth';
-import { formatTime } from '@/utils/format';
+import { formatClock, formatTime, retryHintText } from '@/utils/format';
 import PageHeader from '@/components/PageHeader.vue';
 
 const store = useEnterpriseAuthStore();
@@ -61,7 +61,7 @@ let pollTimer: number | undefined;
 
 const jobColumns = [
   { title: '文件', dataIndex: 'fileName', key: 'fileName' },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 120 },
+  { title: '状态', dataIndex: 'status', key: 'status', width: 170 },
   { title: '页/块', key: 'counts', width: 100 },
   { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 160 },
   { title: '操作', key: 'actions', width: 150 }
@@ -161,17 +161,32 @@ async function loadDetail(jobId: string): Promise<void> {
   }
 }
 
-function startPolling(jobId: string): void {
+function startPolling(jobId: string, intervalMs = 2000): void {
   stopPolling();
   pollTimer = window.setInterval(async () => {
-    const status = jobDetail.value?.status;
-    if (!drawerOpen.value || !status || (status !== 'PENDING' && status !== 'RUNNING')) {
+    const detail = jobDetail.value;
+    if (!drawerOpen.value || !detail) {
       stopPolling();
+      return;
+    }
+    const awaitingRetry = detail.status === 'FAILED' && !!detail.nextRetryAt;
+    const running = detail.status === 'PENDING' || detail.status === 'RUNNING';
+    if (!awaitingRetry && !running) {
+      stopPolling();
+      return;
+    }
+    // 已排期自动重试时放慢轮询（可能等 1 小时）；重新跑起来再加快
+    if (awaitingRetry && intervalMs !== 15000) {
+      startPolling(jobId, 15000);
+      return;
+    }
+    if (running && intervalMs === 15000) {
+      startPolling(jobId);
       return;
     }
     await loadDetail(jobId);
     await loadJobs();
-  }, 2000);
+  }, intervalMs);
 }
 
 function stopPolling(): void {
@@ -215,6 +230,9 @@ onUnmounted(stopPolling);
 const selectedBase = computed(() =>
   bases.value.find((item) => item.id === selectedBaseId.value)
 );
+
+/** 额度不足/识别失败的提示文案（Week 34）。 */
+const jobRetryHint = computed(() => (jobDetail.value ? retryHintText(jobDetail.value) : ''));
 
 const baseColumns = [
   { title: 'ID', dataIndex: 'id', key: 'id', width: 60 },
@@ -585,6 +603,9 @@ onMounted(async () => {
             </template>
             <template v-else-if="column.key === 'status'">
               <a-tag :color="statusColor(record.status)">{{ record.status }}</a-tag>
+              <a-tag v-if="record.errorCode === 'QUOTA_EXHAUSTED'" color="orange">
+                {{ record.nextRetryAt ? `重试 ${formatClock(record.nextRetryAt)}` : '额度用尽' }}
+              </a-tag>
             </template>
             <template v-else-if="column.key === 'counts'">
               {{ record.pageCount }} 页 / {{ record.chunkCount }} 块
@@ -639,6 +660,13 @@ onMounted(async () => {
             <a-descriptions-item label="文档">{{ jobDetail.documentId || '-' }}</a-descriptions-item>
           </a-descriptions>
           <a-alert
+            v-if="jobRetryHint"
+            type="warning"
+            :message="jobRetryHint"
+            show-icon
+            style="margin-bottom: 12px"
+          />
+          <a-alert
             v-if="jobDetail.errorMessage"
             type="error"
             :message="jobDetail.errorMessage"
@@ -673,7 +701,7 @@ onMounted(async () => {
             </a-timeline-item>
           </a-timeline>
           <a-space>
-            <a-button v-if="jobDetail.status === 'FAILED'" type="primary" @click="retryJob">从失败步重试</a-button>
+            <a-button v-if="jobDetail.status === 'FAILED'" type="primary" @click="retryJob">立即重试</a-button>
             <a-button
               v-if="jobDetail.status === 'RUNNING' || jobDetail.status === 'PENDING'"
               danger

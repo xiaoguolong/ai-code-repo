@@ -156,6 +156,15 @@ onMounted(() => void load());
       </template>
     </a-alert>
 
+    <a-alert v-else type="info" show-icon style="margin-bottom: 16px">
+      <template #message>
+        导入顺序：① 企业端建库并上传文档（
+        <router-link to="/ent/knowledge">打开企业知识库 →</router-link>
+        ）；② 回本页点「导入绑定」；③ 用「手动对账」把 MISSING 修正为 ACTIVE。
+        只有 ACTIVE 的绑定能用于知识库问答。
+      </template>
+    </a-alert>
+
     <a-alert v-if="error" type="error" :message="error" show-icon style="margin-bottom: 16px" />
 
     <a-alert

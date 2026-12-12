@@ -15,6 +15,7 @@ import {
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  ReadOutlined,
   ScheduleOutlined,
   TeamOutlined,
   UserOutlined
@@ -52,6 +53,7 @@ const iconMap: Record<string, unknown> = {
   '/approvals': AuditOutlined,
   '/followups': CheckSquareOutlined,
   '/knowledge': DatabaseOutlined,
+  '/how-it-works': ReadOutlined,
   '/ent/knowledge': CloudServerOutlined,
   '/users': TeamOutlined
 };

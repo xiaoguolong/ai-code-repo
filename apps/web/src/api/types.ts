@@ -1,4 +1,4 @@
-/** 鍚庣缁熶竴鍝嶅簲淇″皝锛坉ocs/api/week-16-api.md锛?*/
+/** 后端统一响应信封（docs/api/week-16-api.md）。 */
 export interface ApiEnvelope<T> {
   code: string;
   message: string;
@@ -226,7 +226,7 @@ export interface PlatformUserList {
   items: PlatformUserItem[];
 }
 
-/* ---------- enterprise锛圵eek 30锛岀嫭绔?token锛歴atoken锛?---------- */
+/* ---------- enterprise（Week 30，独立 token / satoken） ---------- */
 
 export interface EnterpriseUser {
   id: number;
@@ -281,7 +281,15 @@ export interface IngestJobSummary {
   pageCount: number;
   chunkCount: number;
   documentId: string;
+  /** 失败分类（Week 34）：QUOTA_EXHAUSTED / OCR_FAILED / LLM_FAILED / EMBEDDING_FAILED / PAGE_LIMIT / INTERNAL；空=无失败 */
+  errorCode: string;
   errorMessage: string;
+  /** 已消耗的自动重试次数 */
+  retryCount: number;
+  /** 厂商建议等待秒数（0=未给出） */
+  retryAfterSeconds: number;
+  /** 下次自动重试时间（null=不再自动重试） */
+  nextRetryAt: string | null;
   createdAt: string;
   finishedAt: string | null;
 }
