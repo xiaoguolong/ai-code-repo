@@ -3,6 +3,7 @@ package com.aicode.enterprise.application;
 import com.aicode.core.domain.OcrMarkdownImageProcessor;
 import com.aicode.core.domain.TextChunker;
 import com.aicode.core.domain.exception.NotFoundException;
+import com.aicode.core.domain.exception.OcrQuotaExceededException;
 import com.aicode.core.domain.model.ChatMessage;
 import com.aicode.core.domain.model.ChatOptions;
 import com.aicode.core.domain.model.ChatResult;
@@ -19,8 +20,12 @@ import com.aicode.core.domain.port.EmbeddingModelPort;
 import com.aicode.core.domain.port.FileStoragePort;
 import com.aicode.core.domain.port.PromptTemplatePort;
 import com.aicode.core.domain.port.VectorStorePort;
+import com.aicode.core.infrastructure.config.OcrProperties;
 import com.aicode.enterprise.domain.model.DocumentMetadata;
+import com.aicode.enterprise.domain.model.IngestFailureCode;
+import com.aicode.enterprise.domain.model.IngestFailureInfo;
 import com.aicode.enterprise.domain.model.IngestJob;
+import com.aicode.enterprise.domain.model.IngestJobBatch;
 import com.aicode.enterprise.domain.model.IngestJobStatus;
 import com.aicode.enterprise.domain.model.IngestJobStep;
 import com.aicode.enterprise.domain.model.IngestStepKey;
@@ -41,6 +46,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,6 +58,10 @@ import java.util.concurrent.TimeUnit;
  * <p>每一步都落 {@link IngestJobStep}（状态/耗时/摘要/prompt/token），供"节点视图"回放。
  * 幂等：重复执行成功的作业直接返回；OCR 已有 {@code ocrMarkdown} 时跳过；
  * 索引使用确定性 documentId（{@code ingest-<jobId>}），重试先删后建。</p>
+ *
+ * <p>Week 34：失败分类落 {@code error_code}；额度耗尽按 5m/15m/1h 延迟重试；
+ * OCR 按批续跑（{@link IngestJobBatch}）不重跑已成功批次；OCR/清洗产物即时落库，
+ * 保证后续步骤失败后重试能真正跳过 OCR。</p>
  */
 @Service
 public class IngestPipeline {
@@ -74,6 +84,12 @@ public class IngestPipeline {
     /** 单批 OCR 最大尝试次数（含首次）。 */
     private static final int OCR_MAX_ATTEMPTS = 3;
 
+    /** 额度耗尽的指标名（Micrometer 转下划线 + 计数器补 _total）。 */
+    private static final String METRIC_QUOTA_EXHAUSTED = "ingest.quota.exhausted";
+
+    /** 延迟重试排期次数指标。 */
+    private static final String METRIC_RETRY_SCHEDULED = "ingest.retry.scheduled";
+
     private final IngestJobPort jobs;
     private final FileStoragePort fileStoragePort;
     private final DocumentOcrPort ocrPort;
@@ -89,6 +105,7 @@ public class IngestPipeline {
     private final PdfPageSplitter pdfPageSplitter;
     private final MeterRegistry meterRegistry;
     private final Clock clock;
+    private final OcrProperties ocrProperties;
 
     public IngestPipeline(
             IngestJobPort jobs,
@@ -105,7 +122,8 @@ public class IngestPipeline {
             IngestProperties properties,
             PdfPageSplitter pdfPageSplitter,
             MeterRegistry meterRegistry,
-            Clock clock
+            Clock clock,
+            OcrProperties ocrProperties
     ) {
         this.jobs = jobs;
         this.fileStoragePort = fileStoragePort;
@@ -122,6 +140,7 @@ public class IngestPipeline {
         this.pdfPageSplitter = pdfPageSplitter;
         this.meterRegistry = meterRegistry;
         this.clock = clock;
+        this.ocrProperties = ocrProperties;
     }
 
     /**
@@ -137,21 +156,27 @@ public class IngestPipeline {
         }
         job = job.running(now());
         jobs.update(job);
+        IngestStepKey currentStep = IngestStepKey.UPLOAD;
         try {
             job = uploadStep(job);
+            currentStep = IngestStepKey.OCR;
             job = ocrStep(job);
             if (cancelled(jobId)) {
                 return;
             }
+            currentStep = IngestStepKey.CLEAN;
             job = cleanStep(job);
             if (cancelled(jobId)) {
                 return;
             }
+            currentStep = IngestStepKey.CHUNK;
             job = chunkStep(job);
+            currentStep = IngestStepKey.EMBED;
             job = embedStep(job);
             if (cancelled(jobId)) {
                 return;
             }
+            currentStep = IngestStepKey.INDEX;
             job = indexStep(job);
             if (cancelled(jobId)) {
                 return;
@@ -165,16 +190,89 @@ public class IngestPipeline {
             if (cancelled(jobId)) {
                 return;
             }
-            String message = rootMessage(ex);
-            IngestJob failed = load(jobId).failed(message, now());
-            jobs.update(failed);
+            IngestFailureCode code = IngestFailureClassifier.classify(currentStep, ex);
+            IngestJob failed = failWithRetry(jobId, code, rootMessage(ex), ex);
             recordJobMetric(failed);
-            log.warn("[ingest] job={} failed: {}", jobId, message);
+            log.warn("[ingest] job={} failed step={} code={}: {}",
+                    jobId, currentStep.apiKey(), code, failed.errorMessage());
         }
     }
 
     /**
-     * 重试失败作业（成功/已取消返回 false）。
+     * 失败落库并按分类决定是否排期自动重试（只有额度耗尽会进延迟队列）。
+     *
+     * @param jobId   作业
+     * @param code    失败分类
+     * @param message 错误摘要
+     * @param ex      原始异常（用于取厂商 Retry-After）
+     * @return 落库后的 FAILED 作业
+     */
+    private IngestJob failWithRetry(String jobId, IngestFailureCode code, String message, Throwable ex) {
+        IngestJob current = load(jobId);
+        IngestFailureInfo failure = current.failure();
+        if (code == IngestFailureCode.QUOTA_EXHAUSTED) {
+            recordQuotaMetric();
+        }
+        int attemptsDone = failure.retryCount();
+        boolean budgetLeft = properties.getRetryMaxAttempts() > 0
+                && attemptsDone < properties.getRetryMaxAttempts();
+        if (!code.retryableByDelay() || !budgetLeft) {
+            IngestJob failed = current.failedWith(code, message, failure.withCode(code), now());
+            jobs.update(failed);
+            if (code.retryableByDelay()) {
+                log.warn("[ingest] job={} 额度耗尽且自动重试预算已用完，等待人工处理", jobId);
+            }
+            return failed;
+        }
+        int nextAttempt = attemptsDone + 1;
+        long vendorWait = vendorRetryAfter(ex);
+        long delaySeconds = vendorWait > 0 ? vendorWait : properties.retryDelaySeconds(nextAttempt);
+        long capSeconds = Math.max(properties.getRetryMaxDelayMinutes(), 1) * 60L;
+        delaySeconds = Math.min(delaySeconds, capSeconds);
+        Instant nextRetryAt = now().plusSeconds(delaySeconds);
+        IngestFailureInfo scheduled = failure.scheduled(code, nextAttempt, vendorWait, nextRetryAt);
+        IngestJob failed = current.failedWith(code, message, scheduled, now());
+        jobs.update(failed);
+        Counter.builder(METRIC_RETRY_SCHEDULED)
+                .tag("attempt", String.valueOf(nextAttempt))
+                .register(meterRegistry)
+                .increment();
+        log.warn("[ingest] job={} 额度耗尽，{}s 后自动重试（第 {}/{} 次）",
+                jobId, delaySeconds, nextAttempt, properties.getRetryMaxAttempts());
+        return failed;
+    }
+
+    /** 从异常链里取厂商 Retry-After（秒）；没有返回 0。 */
+    private static long vendorRetryAfter(Throwable ex) {
+        Throwable current = ex;
+        while (current != null) {
+            if (current instanceof OcrQuotaExceededException quota) {
+                return Math.max(quota.retryAfterSeconds(), 0);
+            }
+            current = current.getCause() == current ? null : current.getCause();
+        }
+        return 0;
+    }
+
+    private void recordQuotaMetric() {
+        String provider = ocrProperties == null || ocrProperties.provider() == null
+                ? "unknown" : ocrProperties.provider();
+        Counter.builder(METRIC_QUOTA_EXHAUSTED).tag("provider", provider)
+                .register(meterRegistry).increment();
+    }
+
+    /**
+     * 延迟重试扫描器调用：原子地把到点作业置回 PENDING。
+     *
+     * @param jobId 作业
+     * @return true=本次拿到执行权，调用方负责 {@code launcher.launch}
+     */
+    public boolean prepareAutoRetry(String jobId) {
+        return jobs.resetForRetry(jobId);
+    }
+
+    /**
+     * 人工重试失败作业（成功/已取消返回 false）。会重置自动重试预算。
      *
      * @param jobId 作业
      * @return 是否受理
@@ -184,10 +282,7 @@ public class IngestPipeline {
         if (job.status() != IngestJobStatus.FAILED) {
             return false;
         }
-        IngestJob reset = new IngestJob(job.jobId(), job.kbId(), job.userId(), job.fileName(), job.fileId(),
-                job.contentHash(), IngestJobStatus.PENDING, job.pageCount(), job.chunkCount(),
-                job.ocrMarkdown(), job.cleanMarkdown(), "", "", job.createdAt(), job.startedAt(), null);
-        jobs.update(reset);
+        jobs.update(job.awaitingManualRetry());
         return true;
     }
 
@@ -204,7 +299,8 @@ public class IngestPipeline {
         }
         IngestJob reset = new IngestJob(job.jobId(), job.kbId(), job.userId(), job.fileName(), job.fileId(),
                 job.contentHash(), IngestJobStatus.PENDING, job.pageCount(), 0,
-                job.ocrMarkdown(), "", "", "", job.createdAt(), job.startedAt(), null);
+                job.ocrMarkdown(), "", "", "", job.createdAt(), job.startedAt(), null,
+                IngestFailureInfo.NONE);
         jobs.update(reset);
         return true;
     }
@@ -277,9 +373,11 @@ public class IngestPipeline {
         try {
             FileContent content = fileStoragePort.load(job.fileId());
             byte[] bytes = content.bytes();
-            int pages;
-            int batches = 1;
+            Map<Integer, IngestJobBatch> saved = savedBatches(job.jobId());
             List<String> pageTexts = new ArrayList<>();
+            int pages;
+            int batches;
+            int reused = 0;
             if (pdfPageSplitter.isPdf(job.fileName(), content.contentType())) {
                 PdfPageSplitter.Batches split = pdfPageSplitter.split(bytes, properties.getOcrBatchPages());
                 if (split.totalPages() > properties.getMaxPages()) {
@@ -288,32 +386,67 @@ public class IngestPipeline {
                 }
                 batches = split.chunks().size();
                 pages = 0;
+                int pageFrom = 1;
                 for (int i = 0; i < batches; i++) {
-                    OcrResult result = recognizeWithRetry(split.chunks().get(i), OcrFileType.PDF);
-                    pages += split.counts().get(i);
-                    pageTexts.add(imageProcessor.clean(result, job.userId()));
+                    int count = split.counts().get(i);
+                    int pageTo = pageFrom + count - 1;
+                    IngestJobBatch reusedBatch = saved.get(i + 1);
+                    if (reusedBatch != null && reusedBatch.matchesRange(pageFrom, pageTo)) {
+                        pageTexts.add(reusedBatch.markdown());
+                        pages += reusedBatch.pageCount();
+                        reused++;
+                    } else {
+                        OcrResult result = recognizeWithRetry(split.chunks().get(i), OcrFileType.PDF);
+                        int ocrPages = result.pageCount() > 0 ? result.pageCount() : count;
+                        pages += ocrPages;
+                        pageTexts.add(storeBatch(job, i + 1, pageFrom, pageTo, ocrPages, result));
+                    }
+                    pageFrom = pageTo + 1;
                     if (i < batches - 1) {
                         pauseBetweenBatches();
                     }
                 }
             } else {
+                batches = 1;
                 OcrResult result = recognizeWithRetry(bytes, OcrFileType.inferFromFileName(job.fileName()));
                 if (result.pageCount() > properties.getMaxPages()) {
                     throw new IllegalStateException("OCR 页数超限：" + result.pageCount()
                             + " > " + properties.getMaxPages());
                 }
                 pages = result.pageCount();
-                pageTexts.add(imageProcessor.clean(result, job.userId()));
+                pageTexts.add(storeBatch(job, 1, 1, Math.max(pages, 1), pages, result));
             }
             String markdown = String.join("\n\n", pageTexts);
+            // 整步成功后批次断点已无用（后续失败重试会直接跳过 OCR）
+            jobs.deleteBatches(job.jobId());
             saveStep(base.succeeded(
-                    "页数=" + pages + "，分批=" + batches + "，字符=" + markdown.length(),
+                    "页数=" + pages + "，分批=" + batches + "，复用批次=" + reused + "，字符=" + markdown.length(),
                     "", "", null, elapsedMs(start), now()));
-            return job.withOcr(pages, markdown);
+            IngestJob updated = job.withOcr(pages, markdown);
+            // 立即落库：后面 clean/embed 失败时重试才能跳过 OCR（W34 修复 W32 只落终态的问题）
+            jobs.update(updated);
+            return updated;
         } catch (RuntimeException ex) {
             saveStep(base.failed(rootMessage(ex), elapsedMs(start), now()));
             throw ex;
         }
+    }
+
+    /** 读取已保存的 OCR 批次（按批号索引，缺失返回空表）。 */
+    private Map<Integer, IngestJobBatch> savedBatches(String jobId) {
+        Map<Integer, IngestJobBatch> saved = new HashMap<>();
+        for (IngestJobBatch batch : jobs.listBatches(jobId, IngestStepKey.OCR)) {
+            saved.put(batch.batchNo(), batch);
+        }
+        return saved;
+    }
+
+    /** 清洗该批 markdown 并落批次断点，返回可拼接文本。 */
+    private String storeBatch(IngestJob job, int batchNo, int pageFrom, int pageTo, int pages, OcrResult result) {
+        String markdown = imageProcessor.clean(result, job.userId());
+        jobs.saveBatch(new IngestJobBatch(job.jobId(), IngestStepKey.OCR, batchNo, pageFrom, pageTo,
+                pages, markdown, now()));
+        return markdown;
     }
 
     /** 批次之间稍作停顿，避免把厂商限流打满。 */
@@ -329,6 +462,9 @@ public class IngestPipeline {
     /**
      * 单批 OCR 重试：429/网络抖动时退避再试（1s、2s），最多 3 次。
      *
+     * <p>额度耗尽（{@link OcrQuotaExceededException}）**不批内重试**：立即冒泡，
+     * 交给延迟重试队列，避免在配额为零时继续烧请求。</p>
+     *
      * @param batch    该批字节
      * @param fileType 文件类型
      * @return OCR 结果
@@ -338,6 +474,8 @@ public class IngestPipeline {
         for (int attempt = 1; attempt <= OCR_MAX_ATTEMPTS; attempt++) {
             try {
                 return ocrPort.recognize(Base64.getEncoder().encodeToString(batch), fileType);
+            } catch (OcrQuotaExceededException ex) {
+                throw ex;
             } catch (RuntimeException ex) {
                 last = ex;
                 if (attempt == OCR_MAX_ATTEMPTS) {
@@ -392,7 +530,9 @@ public class IngestPipeline {
                     prompt.version(), prompt.content(),
                     new TokenUsage(promptTokens, completionTokens, promptTokens + completionTokens),
                     elapsedMs(start), now()));
-            return job.withClean(text);
+            IngestJob updated = job.withClean(text);
+            jobs.update(updated);
+            return updated;
         } catch (RuntimeException ex) {
             saveStep(base.failed(rootMessage(ex), elapsedMs(start), now()));
             throw ex;
@@ -532,7 +672,8 @@ public class IngestPipeline {
         return cleaned;
     }
 
-    private static int firstHeadingIndex(String text) {        int index = 0;
+    private static int firstHeadingIndex(String text) {
+        int index = 0;
         while (index < text.length()) {
             int lineEnd = text.indexOf('\n', index);
             String line = (lineEnd < 0 ? text.substring(index) : text.substring(index, lineEnd)).trim();

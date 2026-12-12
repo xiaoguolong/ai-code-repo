@@ -1,6 +1,9 @@
 package com.aicode.enterprise.infrastructure.persistence;
 
+import com.aicode.enterprise.domain.model.IngestFailureCode;
+import com.aicode.enterprise.domain.model.IngestFailureInfo;
 import com.aicode.enterprise.domain.model.IngestJob;
+import com.aicode.enterprise.domain.model.IngestJobBatch;
 import com.aicode.enterprise.domain.model.IngestJobStatus;
 import com.aicode.enterprise.domain.model.IngestJobStep;
 import com.aicode.enterprise.domain.model.IngestStepKey;
@@ -14,6 +17,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 
@@ -138,5 +142,84 @@ class JdbcIngestJobAdapterTest {
         assertThat(steps.get(0).status()).isEqualTo(IngestStepStatus.SUCCEEDED);
         assertThat(steps.get(0).durationMs()).isEqualTo(12);
         assertThat(steps.get(0).inputSummary()).contains("c.pdf");
+    }
+
+    // ---------- Week 34：失败分类 / 延迟重试 / 批次断点 ----------
+
+    @Test
+    void persistsFailureClassificationAndRetrySchedule() {
+        ingestJobPort.create(IngestJob.pending("job-11", KB_ID, USER_ID, "q.pdf", "hash-11", now));
+        IngestJob failed = ingestJobPort.findById("job-11").orElseThrow().running(now)
+                .failedWith(IngestFailureCode.QUOTA_EXHAUSTED, "OCR quota exhausted (HTTP 429)",
+                        new IngestFailureInfo(IngestFailureCode.QUOTA_EXHAUSTED, 1, 1200,
+                                now.plusSeconds(1200)), now);
+        ingestJobPort.update(failed);
+
+        IngestJob loaded = ingestJobPort.findById("job-11").orElseThrow();
+        assertThat(loaded.status()).isEqualTo(IngestJobStatus.FAILED);
+        assertThat(loaded.failure().code()).isEqualTo(IngestFailureCode.QUOTA_EXHAUSTED);
+        assertThat(loaded.failure().retryCount()).isEqualTo(1);
+        assertThat(loaded.failure().retryAfterSeconds()).isEqualTo(1200);
+        assertThat(loaded.failure().nextRetryAt()).isEqualTo(now.plusSeconds(1200));
+    }
+
+    @Test
+    void historicalRowsDefaultToNoFailureCode() {
+        jdbcTemplate.update("""
+                        INSERT INTO ingest_job (job_id, kb_id, user_id, file_name, content_hash, status,
+                                                created_at)
+                        VALUES (?, ?, ?, ?, ?, 'SUCCEEDED', ?)
+                        """, "job-12", KB_ID, USER_ID, "old.pdf", "hash-12", Timestamp.from(now));
+
+        IngestJob loaded = ingestJobPort.findById("job-12").orElseThrow();
+        assertThat(loaded.failure().code()).isEqualTo(IngestFailureCode.NONE);
+        assertThat(loaded.failure().retryCount()).isZero();
+        assertThat(loaded.failure().retryAfterSeconds()).isZero();
+        assertThat(loaded.failure().nextRetryAt()).isNull();
+    }
+
+    @Test
+    void findsDueRetriesAndResetsOnlyScheduledOnes() {
+        ingestJobPort.create(IngestJob.pending("job-13", KB_ID, USER_ID, "a.pdf", "hash-13", now));
+        ingestJobPort.create(IngestJob.pending("job-14", KB_ID, USER_ID, "b.pdf", "hash-14", now));
+        IngestJob scheduled = ingestJobPort.findById("job-13").orElseThrow().running(now)
+                .failedWith(IngestFailureCode.QUOTA_EXHAUSTED, "429",
+                        new IngestFailureInfo(IngestFailureCode.QUOTA_EXHAUSTED, 1, 0, now.plusSeconds(60)), now);
+        ingestJobPort.update(scheduled);
+        IngestJob plain = ingestJobPort.findById("job-14").orElseThrow().running(now)
+                .failedWith(IngestFailureCode.OCR_FAILED, "500",
+                        new IngestFailureInfo(IngestFailureCode.OCR_FAILED, 0, 0, null), now);
+        ingestJobPort.update(plain);
+
+        assertThat(ingestJobPort.findDueRetries(now.plusSeconds(30), 10)).isEmpty();
+        assertThat(ingestJobPort.findDueRetries(now.plusSeconds(120), 10))
+                .extracting(IngestJob::jobId).containsExactly("job-13");
+
+        assertThat(ingestJobPort.resetForRetry("job-14")).isFalse();
+        assertThat(ingestJobPort.resetForRetry("job-13")).isTrue();
+        assertThat(ingestJobPort.resetForRetry("job-13")).isFalse();
+        IngestJob pending = ingestJobPort.findById("job-13").orElseThrow();
+        assertThat(pending.status()).isEqualTo(IngestJobStatus.PENDING);
+        assertThat(pending.failure().nextRetryAt()).isNull();
+        assertThat(pending.failure().retryCount()).isEqualTo(1);
+        assertThat(pending.errorMessage()).isEmpty();
+    }
+
+    @Test
+    void savesAndDeletesOcrBatches() {
+        ingestJobPort.create(IngestJob.pending("job-15", KB_ID, USER_ID, "big.pdf", "hash-15", now));
+        ingestJobPort.saveBatch(new IngestJobBatch("job-15", IngestStepKey.OCR, 1, 1, 8, 8, "# 第一批", now));
+        ingestJobPort.saveBatch(new IngestJobBatch("job-15", IngestStepKey.OCR, 2, 9, 16, 8, "# 第二批", now));
+        // 同批号重复保存按 upsert 处理
+        ingestJobPort.saveBatch(new IngestJobBatch("job-15", IngestStepKey.OCR, 2, 9, 16, 8, "# 第二批(改)", now));
+
+        List<IngestJobBatch> batches = ingestJobPort.listBatches("job-15", IngestStepKey.OCR);
+        assertThat(batches).hasSize(2);
+        assertThat(batches.get(1).markdown()).isEqualTo("# 第二批(改)");
+        assertThat(batches.get(0).matchesRange(1, 8)).isTrue();
+        assertThat(batches.get(0).matchesRange(1, 7)).isFalse();
+
+        assertThat(ingestJobPort.deleteBatches("job-15")).isEqualTo(2);
+        assertThat(ingestJobPort.listBatches("job-15", IngestStepKey.OCR)).isEmpty();
     }
 }

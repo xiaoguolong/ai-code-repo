@@ -167,12 +167,37 @@ class CreateIngestJobUseCaseTest {
         }
 
         @Override
+        public List<IngestJob> findDueRetries(java.time.Instant now, int limit) {
+            return List.of();
+        }
+
+        @Override
+        public boolean resetForRetry(String jobId) {
+            return false;
+        }
+
+        @Override
         public void saveStep(IngestJobStep step) {
         }
 
         @Override
         public List<IngestJobStep> listSteps(String jobId) {
             return List.of();
+        }
+
+        @Override
+        public void saveBatch(com.aicode.enterprise.domain.model.IngestJobBatch batch) {
+        }
+
+        @Override
+        public List<com.aicode.enterprise.domain.model.IngestJobBatch> listBatches(
+                String jobId, com.aicode.enterprise.domain.model.IngestStepKey key) {
+            return List.of();
+        }
+
+        @Override
+        public int deleteBatches(String jobId) {
+            return 0;
         }
 
         @Override

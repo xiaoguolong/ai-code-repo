@@ -84,6 +84,21 @@ ocr:
   model: ${OCR_MODEL:paddleocr-vl-0.9b}
   timeout-seconds: 120
 
+# Week 32–34：入库流水线。额度耗尽按 5m/15m/1h 自动重试，最多 3 次。
+ingest:
+  clean-enabled: ${INGEST_CLEAN_ENABLED:true}
+  max-pages: ${INGEST_MAX_PAGES:200}
+  ocr-batch-pages: ${INGEST_OCR_BATCH_PAGES:8}
+  # 生产建议 deepseek-chat（非推理模型）；空 = 沿用 llm.model，调用失败自动回退
+  clean-model: ${INGEST_CLEAN_MODEL:}
+  worker-count: ${INGEST_WORKER_COUNT:2}
+  queue-capacity: ${INGEST_QUEUE_CAPACITY:64}
+  retry-max-attempts: ${INGEST_RETRY_MAX_ATTEMPTS:3}
+  retry-delays-minutes: ${INGEST_RETRY_DELAYS_MINUTES:5,15,60}
+  retry-max-delay-minutes: ${INGEST_RETRY_MAX_DELAY_MINUTES:180}
+  retry-scan-interval-ms: ${INGEST_RETRY_SCAN_INTERVAL_MS:60000}
+  retry-scan-limit: ${INGEST_RETRY_SCAN_LIMIT:20}
+
 # 登录密码哈希盐。生产必须通过环境变量覆盖，禁止用默认值。
 auth:
   password-salt: ${AUTH_PASSWORD_SALT:}

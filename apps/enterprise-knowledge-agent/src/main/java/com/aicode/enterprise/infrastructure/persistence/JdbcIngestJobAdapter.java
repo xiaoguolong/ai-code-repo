@@ -1,6 +1,9 @@
 package com.aicode.enterprise.infrastructure.persistence;
 
+import com.aicode.enterprise.domain.model.IngestFailureCode;
+import com.aicode.enterprise.domain.model.IngestFailureInfo;
 import com.aicode.enterprise.domain.model.IngestJob;
+import com.aicode.enterprise.domain.model.IngestJobBatch;
 import com.aicode.enterprise.domain.model.IngestJobStatus;
 import com.aicode.enterprise.domain.model.IngestJobStep;
 import com.aicode.enterprise.domain.model.IngestStepKey;
@@ -21,7 +24,8 @@ import java.util.Optional;
  * 入库作业/步骤落库适配器（Week 32，表 {@code ingest_job}/{@code ingest_job_step}，迁移 V8）。
  *
  * <p>步骤写入用「先 UPDATE 影响 0 行再 INSERT」：PostgreSQL 与 H2 的 upsert 语法不同
- * （与 {@link JdbcSsoUserLinkAdapter} 同口径）。</p>
+ * （与 {@link JdbcSsoUserLinkAdapter} 同口径）。Week 34 增加失败分类/延迟重试列
+ * 与 {@code ingest_job_batch} 批次断点。</p>
  */
 @Component
 public class JdbcIngestJobAdapter implements IngestJobPort {
@@ -29,6 +33,7 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
     private static final String JOB_COLUMNS = """
             SELECT job_id, kb_id, user_id, file_name, file_id, content_hash, status,
                    page_count, chunk_count, ocr_markdown, clean_markdown, document_id, error_message,
+                   error_code, retry_count, retry_after_seconds, next_retry_at,
                    created_at, started_at, finished_at
             FROM ingest_job
             """;
@@ -40,9 +45,15 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
             FROM ingest_job_step
             """;
 
+    private static final String BATCH_COLUMNS = """
+            SELECT job_id, step_key, batch_no, page_from, page_to, page_count, markdown, created_at
+            FROM ingest_job_batch
+            """;
+
     private final JdbcTemplate jdbcTemplate;
     private final RowMapper<IngestJob> jobMapper = new IngestJobRowMapper();
     private final RowMapper<IngestJobStep> stepMapper = new IngestJobStepRowMapper();
+    private final RowMapper<IngestJobBatch> batchMapper = new IngestJobBatchRowMapper();
 
     public JdbcIngestJobAdapter(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -53,12 +64,16 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
         jdbcTemplate.update("""
                         INSERT INTO ingest_job (job_id, kb_id, user_id, file_name, file_id, content_hash,
                                                 status, page_count, chunk_count, ocr_markdown, clean_markdown,
-                                                document_id, error_message, created_at, started_at, finished_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                                document_id, error_message, error_code, retry_count,
+                                                retry_after_seconds, next_retry_at,
+                                                created_at, started_at, finished_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                 job.jobId(), job.kbId(), job.userId(), job.fileName(), job.fileId(), job.contentHash(),
                 job.status().name(), job.pageCount(), job.chunkCount(), job.ocrMarkdown(), job.cleanMarkdown(),
-                job.documentId(), job.errorMessage(), ts(job.createdAt()), ts(job.startedAt()), ts(job.finishedAt()));
+                job.documentId(), job.errorMessage(), job.failure().code().name(), job.failure().retryCount(),
+                toNullableSeconds(job.failure().retryAfterSeconds()), ts(job.failure().nextRetryAt()),
+                ts(job.createdAt()), ts(job.startedAt()), ts(job.finishedAt()));
     }
 
     @Override
@@ -66,12 +81,15 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
         jdbcTemplate.update("""
                         UPDATE ingest_job
                         SET file_id = ?, status = ?, page_count = ?, chunk_count = ?, ocr_markdown = ?,
-                            clean_markdown = ?, document_id = ?, error_message = ?, started_at = ?, finished_at = ?
+                            clean_markdown = ?, document_id = ?, error_message = ?, error_code = ?,
+                            retry_count = ?, retry_after_seconds = ?, next_retry_at = ?,
+                            started_at = ?, finished_at = ?
                         WHERE job_id = ?
                         """,
                 job.fileId(), job.status().name(), job.pageCount(), job.chunkCount(), job.ocrMarkdown(),
-                job.cleanMarkdown(), job.documentId(), job.errorMessage(), ts(job.startedAt()),
-                ts(job.finishedAt()), job.jobId());
+                job.cleanMarkdown(), job.documentId(), job.errorMessage(), job.failure().code().name(),
+                job.failure().retryCount(), toNullableSeconds(job.failure().retryAfterSeconds()),
+                ts(job.failure().nextRetryAt()), ts(job.startedAt()), ts(job.finishedAt()), job.jobId());
     }
 
     @Override
@@ -93,6 +111,25 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
         return jdbcTemplate.query(
                 JOB_COLUMNS + " WHERE kb_id = ? ORDER BY created_at DESC, job_id DESC LIMIT ?",
                 jobMapper, kbId, Math.max(limit, 0));
+    }
+
+    @Override
+    public List<IngestJob> findDueRetries(Instant now, int limit) {
+        return jdbcTemplate.query(
+                JOB_COLUMNS + " WHERE status = 'FAILED' AND next_retry_at IS NOT NULL AND next_retry_at <= ?"
+                        + " ORDER BY next_retry_at ASC LIMIT ?",
+                jobMapper, ts(now), Math.max(limit, 0));
+    }
+
+    @Override
+    public boolean resetForRetry(String jobId) {
+        int updated = jdbcTemplate.update("""
+                        UPDATE ingest_job
+                        SET status = 'PENDING', error_message = '', error_code = '',
+                            retry_after_seconds = NULL, next_retry_at = NULL, finished_at = NULL
+                        WHERE job_id = ? AND status = 'FAILED' AND next_retry_at IS NOT NULL
+                        """, jobId);
+        return updated > 0;
     }
 
     @Override
@@ -128,10 +165,43 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
     }
 
     @Override
+    public void saveBatch(IngestJobBatch batch) {
+        int updated = jdbcTemplate.update("""
+                        UPDATE ingest_job_batch
+                        SET page_from = ?, page_to = ?, page_count = ?, markdown = ?, created_at = ?
+                        WHERE job_id = ? AND step_key = ? AND batch_no = ?
+                        """,
+                batch.pageFrom(), batch.pageTo(), batch.pageCount(), batch.markdown(), ts(batch.createdAt()),
+                batch.jobId(), batch.key().apiKey(), batch.batchNo());
+        if (updated == 0) {
+            jdbcTemplate.update("""
+                            INSERT INTO ingest_job_batch (job_id, step_key, batch_no, page_from, page_to,
+                                page_count, markdown, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                    batch.jobId(), batch.key().apiKey(), batch.batchNo(), batch.pageFrom(), batch.pageTo(),
+                    batch.pageCount(), batch.markdown(), ts(batch.createdAt()));
+        }
+    }
+
+    @Override
+    public List<IngestJobBatch> listBatches(String jobId, IngestStepKey key) {
+        return jdbcTemplate.query(
+                BATCH_COLUMNS + " WHERE job_id = ? AND step_key = ? ORDER BY batch_no ASC",
+                batchMapper, jobId, key.apiKey());
+    }
+
+    @Override
+    public int deleteBatches(String jobId) {
+        return jdbcTemplate.update("DELETE FROM ingest_job_batch WHERE job_id = ?", jobId);
+    }
+
+    @Override
     public int failUnfinished(String reason) {
         return jdbcTemplate.update("""
                         UPDATE ingest_job
-                        SET status = 'FAILED', error_message = ?, finished_at = CURRENT_TIMESTAMP
+                        SET status = 'FAILED', error_message = ?, error_code = 'INTERNAL',
+                            next_retry_at = NULL, finished_at = CURRENT_TIMESTAMP
                         WHERE status IN ('RUNNING', 'PENDING')
                         """, reason);
     }
@@ -143,6 +213,15 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
                 jobId);
     }
 
+    /**
+     * 把"0 表示未知"映射为 NULL，避免把 0 当真实建议写进库。
+     *
+     * @param seconds 秒数（0=未知）
+     * @return 可空整数
+     */
+    private static Integer toNullableSeconds(long seconds) {
+        return seconds <= 0 ? null : (int) Math.min(seconds, Integer.MAX_VALUE);
+    }
     private static Timestamp ts(Instant instant) {
         return instant == null ? null : Timestamp.from(instant);
     }
@@ -155,6 +234,15 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
     private static final class IngestJobRowMapper implements RowMapper<IngestJob> {
         @Override
         public IngestJob mapRow(ResultSet rs, int rowNum) throws SQLException {
+            // wasNull() 只反映最近一次读取，必须先取 retry_after_seconds 再判断
+            int retryAfterRaw = rs.getInt("retry_after_seconds");
+            long retryAfter = rs.wasNull() ? 0 : retryAfterRaw;
+            int retryCount = rs.getInt("retry_count");
+            IngestFailureInfo failure = new IngestFailureInfo(
+                    IngestFailureCode.fromStored(rs.getString("error_code")),
+                    retryCount,
+                    retryAfter,
+                    instant(rs.getTimestamp("next_retry_at")));
             return new IngestJob(
                     rs.getString("job_id"),
                     rs.getLong("kb_id"),
@@ -171,7 +259,8 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
                     rs.getString("error_message"),
                     instant(rs.getTimestamp("created_at")),
                     instant(rs.getTimestamp("started_at")),
-                    instant(rs.getTimestamp("finished_at")));
+                    instant(rs.getTimestamp("finished_at")),
+                    failure);
         }
     }
 
@@ -194,6 +283,22 @@ public class JdbcIngestJobAdapter implements IngestJobPort {
                     rs.getString("error_message"),
                     instant(rs.getTimestamp("created_at")),
                     instant(rs.getTimestamp("updated_at")));
+        }
+    }
+
+    /** ingest_job_batch 行映射。 */
+    private static final class IngestJobBatchRowMapper implements RowMapper<IngestJobBatch> {
+        @Override
+        public IngestJobBatch mapRow(ResultSet rs, int rowNum) throws SQLException {
+            return new IngestJobBatch(
+                    rs.getString("job_id"),
+                    IngestStepKey.fromKey(rs.getString("step_key")),
+                    rs.getInt("batch_no"),
+                    rs.getInt("page_from"),
+                    rs.getInt("page_to"),
+                    rs.getInt("page_count"),
+                    rs.getString("markdown"),
+                    instant(rs.getTimestamp("created_at")));
         }
     }
 }
